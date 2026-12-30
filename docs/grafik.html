@@ -1,0 +1,591 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Manaliz Grafik</title>
+<!-- TradingView Lightweight Charts™ — Apache 2.0, uygulama içinden yüklenir (CDN yok) -->
+<script src="lightweight-charts.js"></script>
+<script src="drawings.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #13141A;
+               font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; }
+  #chart  { position: absolute; inset: 0; }
+  #legend { position: absolute; left: 12px; top: 8px; z-index: 5; pointer-events: none;
+            font-size: 12px; color: #8A8A90; font-variant-numeric: tabular-nums; line-height: 1.6; }
+  #legend b   { color: #EBEBEB; font-weight: 600; margin-right: 10px; }
+  #legend .v  { color: #EBEBEB; margin-right: 8px; }
+  #legend .up { color: #2ECC71; } #legend .dn { color: #E74C3C; }
+  #legend .ov { font-size: 11px; }
+  #legend .ov span { margin-right: 12px; }
+  .plg { position: absolute; left: 12px; z-index: 5; pointer-events: none; font-size: 11px;
+         color: #8A8A90; font-variant-numeric: tabular-nums; white-space: nowrap;
+         background: rgba(19,20,26,0.72); padding: 1px 6px; border-radius: 4px; }
+  .plg b { color: #C9C9CE; font-weight: 600; margin-right: 8px; }
+  .plg span { margin-right: 10px; }
+  /* Isı haritası seçicisi (grafik içi): Model 1|2 + pencere */
+  #heatCtl { position: absolute; left: 12px; top: 52px; z-index: 6; display: none; gap: 6px;
+             align-items: center; font-size: 11px; color: #8A8A90; }
+  #heatCtl .seg { display: inline-flex; background: rgba(19,20,26,0.85); border: 1px solid rgba(255,255,255,0.14);
+                  border-radius: 6px; overflow: hidden; }
+  #heatCtl button { background: transparent; border: 0; color: #8A8A90; font: inherit; font-weight: 600;
+                    padding: 3px 8px; cursor: pointer; }
+  #heatCtl button.on { background: rgba(24,168,154,0.40); color: #fff; }
+  #heatCtl button:disabled { color: #3c3c44; cursor: default; }
+  /* Safari sürümü (iPhone/iPad): ad başlıkta, ısı seçicisi göstergeler listesinde; uzun etiket fiyat ekseninin üstüne taşmasın */
+  .web #chart { touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  .web #legend { font-size: 11px; left: 6px; top: 4px; max-width: calc(100% - 82px); box-sizing: border-box;
+                 padding: 0 6px; border-radius: 4px; background: rgba(19,20,26,0.72); }
+  .web #legend .ov span { display: inline-block; white-space: nowrap; margin-right: 8px; }
+  .web #legend .ov span span { margin: 0; }
+  .web #legend b, .web #heatCtl { display: none !important; }
+  .web .plg { left: 6px; font-size: 10px; max-width: calc(100% - 82px); overflow: hidden; text-overflow: ellipsis; box-sizing: border-box; }
+  #heatCtl .lbl { background: rgba(19,20,26,0.85); padding: 3px 6px; border-radius: 6px; }
+</style>
+</head>
+<body>
+<div id="chart"></div>
+<div id="legend"></div>
+<div id="heatCtl"></div>
+<script>
+(function () {
+  "use strict";
+  const LWC = window.LightweightCharts;
+  const el = document.getElementById("chart");
+  const legend = document.getElementById("legend");
+
+  let chart = null, candleSeries = null, volSeries = null, payload = null;
+  let seriesByKey = {}, lastTime = {}, lastCandle = null, hovering = false;
+  let lastPt = {}, paneLegends = [];   // panel etiketleri: son nokta + DOM
+
+  // Sayfa çerçeve içinde açılır.
+  const WEB = window.parent !== window;
+  if (WEB) document.body.classList.add("web");
+  // Telefon: eksen etiketinde ad yazılmaz (son mumların üstünü kapatıyordu); adlar sol üstte renkli ve hep görünür.
+  const DAR = WEB && Math.min(window.innerWidth, screen.width, screen.height) < 600;
+  function eksenAdi(t) { return DAR ? "" : t; }
+
+  function post(msg) {
+    if (WEB) { window.parent.postMessage(msg, location.origin); return; }
+    try { window.webkit.messageHandlers.manaliz.postMessage(msg); } catch (e) {}
+  }
+  window.onerror = function (m, src, line) { post({ type: "error", message: String(m) + " @" + line }); };
+
+  // Çizim katmanı (drawings.js)
+  const draw = window.ManalizDrawings.create({
+    el: el,
+    chart: function () { return chart; },
+    series: function () { return candleSeries; },
+    payload: function () { return payload; },
+    num: function (v) { return num(v); },
+    post: post,
+    readOnly: WEB
+  });
+
+  function options() {
+    return {
+      autoSize: true,
+      layout: {
+        background: { type: "solid", color: "#13141A" },
+        textColor: "#8A8A90", fontSize: 11, attributionLogo: true,
+        panes: { separatorColor: "rgba(255,255,255,0.12)",
+                 separatorHoverColor: "rgba(45,212,196,0.25)", enableResize: true }
+      },
+      grid: { vertLines: { color: "rgba(255,255,255,0.04)" },
+              horzLines: { color: "rgba(255,255,255,0.04)" } },
+      crosshair: { mode: LWC.CrosshairMode.Normal },
+      rightPriceScale: { borderColor: "rgba(255,255,255,0.12)" },
+      timeScale: { borderColor: "rgba(255,255,255,0.12)", timeVisible: true,
+                   secondsVisible: false, rightOffset: 8 },
+      localization: { locale: "tr-TR" }   // tarih etiketleri Türkçe; fiyat biçimi priceFormat'tan
+    };
+  }
+
+  function fmt(s) {
+    if (s.format === "volume") return { type: "volume" };
+    const prec = s.precision == null ? 2 : s.precision;
+    return { type: "price", precision: prec, minMove: Math.pow(10, -prec) };
+  }
+
+  function track(key, data) {
+    lastTime[key] = data && data.length ? data[data.length - 1].time : -Infinity;
+    if (data && data.length) lastPt[key] = data[data.length - 1];
+  }
+
+  // Son noktası şeffaf (pasif) olan serinin sağ eksen etiketi gizlenir
+  // (Supertrend: aktif olmayan yönün siyah etiketi görünmesin)
+  const CLEAR = "rgba(0,0,0,0)";
+  function syncLabel(ser, s, pt) {
+    if (!ser || !pt || s.type === "histogram" || s.title === "") return;
+    const active = pt.color !== CLEAR;
+    try { ser.applyOptions({ lastValueVisible: active, title: active ? eksenAdi(s.title) : "" }); } catch (e) {}
+  }
+
+  // ── Arka plan bandı (Pine bgcolor): mum genişliğini boşluksuz dolduran renkli
+  // bloklar, serilerin ARKASINDA. Sütun grafiğiyle çizilince sütun aralarındaki
+  // boşluklar perde gibi dikey çizgiler oluşturuyordu.
+  function BandPrimitive() {
+    let chartRef = null, req = null, sorted = [];
+    const map = new Map();
+    function rebuild() { sorted = Array.from(map.entries()).sort(function (a, b) { return a[0] - b[0]; }); }
+    this.setData = function (arr) {
+      map.clear();
+      (arr || []).forEach(function (p) { if (p.color) map.set(p.time, p.color); });
+      rebuild(); if (req) req();
+    };
+    this.update = function (arr) {
+      (arr || []).forEach(function (p) { if (p.color) map.set(p.time, p.color); else map.delete(p.time); });
+      rebuild(); if (req) req();
+    };
+    const renderer = {
+      draw: function () {},
+      drawBackground: function (target) {
+        if (!chartRef) return;
+        // Gerçek mum aralığı: options().barSpacing yakınlaştırmadan sonra güncel değil
+        // (ayar 6 px derken çizim ~2.75 px → bloklar arasında boşluk kalıyordu)
+        const ts = chartRef.timeScale();
+        const c0 = ts.logicalToCoordinate(0), c1 = ts.logicalToCoordinate(1);
+        if (c0 == null || c1 == null) return;
+        const sp = Math.abs(c1 - c0);
+        target.useBitmapCoordinateSpace(function (scope) {
+          const ctx = scope.context, hr = scope.horizontalPixelRatio;
+          const W = scope.bitmapSize.width, H = scope.bitmapSize.height;
+          for (let k = 0; k < sorted.length; k++) {
+            const x = ts.timeToCoordinate(sorted[k][0]);
+            if (x == null) continue;
+            // Komşu mumların kenarları aynı piksele yuvarlanır → boşluk kalmaz
+            const l = Math.round((x - sp / 2) * hr), r = Math.round((x + sp / 2) * hr);
+            if (r < 0 || l > W) continue;
+            ctx.fillStyle = sorted[k][1];
+            ctx.fillRect(l, 0, r - l, H);
+          }
+        });
+      }
+    };
+    const view = { zOrder: function () { return "bottom"; }, renderer: function () { return renderer; } };
+    this.attached = function (p) { chartRef = p.chart; req = p.requestUpdate; };
+    this.detached = function () { chartRef = null; req = null; };
+    this.updateAllViews = function () {};
+    this.paneViews = function () { return [view]; };
+  }
+  let bandsByKey = {};
+
+  // ── Tahmini likidasyon ısı haritası (Coinglass tarzı): mor → sarı, mumların ARKASINDA ──
+  // Model 2 ("Renk 3"): lacivert → mavi → camgöbeği → yeşil-sarı → turuncu, 16 kademe
+  const HEAT2 = (function () {
+    const stops = [[10,15,74],[16,48,176],[31,95,240],[24,168,240],[32,224,208],[128,240,128],[240,224,64],[255,160,32]];
+    const out = [];
+    for (let i = 0; i < 16; i++) {
+      const f = i / 15 * (stops.length - 1), k = Math.min(stops.length - 2, Math.floor(f)), t = f - k;
+      const c = stops[k].map(function (v, j) { return Math.round(v + (stops[k + 1][j] - v) * t); });
+      out.push("rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + (0.55 + 0.4 * i / 15).toFixed(2) + ")");
+    }
+    return out;
+  })();
+  const HEAT = ["rgba(68,1,84,0.30)", "rgba(72,40,120,0.36)", "rgba(62,74,137,0.42)", "rgba(49,104,142,0.48)",
+                "rgba(38,130,142,0.54)", "rgba(31,158,137,0.60)", "rgba(53,183,121,0.66)", "rgba(109,205,89,0.72)",
+                "rgba(180,222,44,0.80)", "rgba(253,231,37,0.88)"];
+  function HeatPrimitive() {
+    let chartRef = null, seriesRef = null, req = null, data = null;
+    this.setData = function (d) { data = d; if (req) req(); };
+    const renderer = {
+      draw: function () {},
+      drawBackground: function (target) {
+        if (!chartRef || !seriesRef || !data || !data.rows) return;
+        const ts = chartRef.timeScale();
+        const c0 = ts.logicalToCoordinate(0), c1 = ts.logicalToCoordinate(1);
+        if (c0 == null || c1 == null) return;
+        const sp = Math.abs(c1 - c0);
+        target.useMediaCoordinateSpace(function (scope) {
+          const ctx = scope.context, W = scope.mediaSize.width, H = scope.mediaSize.height;
+          for (const row of data.rows) {
+            const yTop = seriesRef.priceToCoordinate(row.p + data.step);
+            const yBot = seriesRef.priceToCoordinate(row.p);
+            if (yTop == null || yBot == null) continue;
+            const y = Math.min(yTop, yBot), h = Math.max(1, Math.abs(yBot - yTop));
+            if (y > H || y + h < 0) continue;
+            const pal = data.model === 2 ? HEAT2 : HEAT;
+            for (const r of row.r) {
+              const xa = ts.timeToCoordinate(r[0]), xb = ts.timeToCoordinate(r[1]);
+              if (xa == null || xb == null) continue;
+              const l = xa - sp / 2, w = xb - xa + sp;
+              if (l > W || l + w < 0) continue;
+              ctx.fillStyle = pal[Math.min(pal.length - 1, Math.max(0, r[2] - 1))];
+              ctx.fillRect(l, y, w, h);
+            }
+          }
+        });
+      }
+    };
+    const view = { zOrder: function () { return "bottom"; }, renderer: function () { return renderer; } };
+    this.attached = function (p) { chartRef = p.chart; seriesRef = p.series; req = p.requestUpdate; };
+    this.detached = function () { chartRef = null; seriesRef = null; req = null; };
+    this.updateAllViews = function () {};
+    this.paneViews = function () { return [view]; };
+  }
+
+  // ── Tahmini likidasyon haritası: sağ kenarda fiyat seviyesine göre yatay sütunlar
+  //    (long kırmızı, short yeşil) + birikimli eğriler (fiyattan uzaklaştıkça toplam) ──
+  function MapPrimitive() {
+    let seriesRef = null, req = null, data = null;
+    this.setData = function (d) { data = d; if (req) req(); };
+    const renderer = {
+      draw: function (target) {
+        if (!seriesRef || !data || !data.levels || !data.levels.length) return;
+        target.useMediaCoordinateSpace(function (scope) {
+          const ctx = scope.context, W = scope.mediaSize.width;
+          const maxW = Math.min(150, W * 0.22), right = W - 2;
+          let mx = 0, totL = 0, totS = 0;
+          data.levels.forEach(function (l) { mx = Math.max(mx, l[1], l[2]); totL += l[1]; totS += l[2]; });
+          if (mx <= 0) return;
+          // Sütunlar
+          data.levels.forEach(function (l) {
+            const yTop = seriesRef.priceToCoordinate(l[0] + data.step), yBot = seriesRef.priceToCoordinate(l[0]);
+            if (yTop == null || yBot == null) return;
+            const y = Math.min(yTop, yBot), h = Math.max(1, Math.abs(yBot - yTop) - 1);
+            if (l[1] > 0) { ctx.fillStyle = "rgba(231,76,60,0.75)"; const w = l[1] / mx * maxW; ctx.fillRect(right - w, y, w, h); }
+            if (l[2] > 0) { ctx.fillStyle = "rgba(46,204,113,0.75)"; const w = l[2] / mx * maxW; ctx.fillRect(right - w, y, w, h); }
+          });
+          // Birikimli eğriler: fiyattan aşağı long, yukarı short (tam genişlik = o taraftaki toplam)
+          function curve(list, idx, tot, color) {
+            if (tot <= 0) return;
+            let acc = 0; ctx.beginPath(); let started = false;
+            list.forEach(function (l) {
+              acc += l[idx];
+              const y = seriesRef.priceToCoordinate(l[0] + data.step / 2);
+              if (y == null) return;
+              const x = right - acc / tot * maxW;
+              if (!started) { ctx.moveTo(right, y); started = true; }
+              ctx.lineTo(x, y);
+            });
+            ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.stroke();
+          }
+          const below = data.levels.filter(function (l) { return l[0] < data.price; }).reverse();
+          const above = data.levels.filter(function (l) { return l[0] >= data.price; });
+          curve(below, 1, totL, "rgba(255,120,100,0.95)");
+          curve(above, 2, totS, "rgba(120,240,160,0.95)");
+          // Başlık
+          ctx.font = "10px -apple-system, sans-serif"; ctx.textAlign = "right"; ctx.fillStyle = "rgba(235,235,235,0.75)";
+          function k(v) { return v >= 1e9 ? (v / 1e9).toFixed(2) + "B" : v >= 1e6 ? (v / 1e6).toFixed(1) + "M" : (v / 1e3).toFixed(0) + "K"; }
+          // Panelin alt kenarında (üstte OHLC satırının üstüne biniyordu)
+          ctx.fillText("Lik. haritası (tahmini) · long " + k(totL) + " · short " + k(totS), right, scope.mediaSize.height - 6);
+        });
+      }
+    };
+    const view = { zOrder: function () { return "top"; }, renderer: function () { return renderer; } };
+    this.attached = function (p) { seriesRef = p.series; req = p.requestUpdate; };
+    this.detached = function () { seriesRef = null; req = null; };
+    this.updateAllViews = function () {};
+    this.paneViews = function () { return [view]; };
+  }
+  let heatPrim = null, mapPrim = null;
+
+  // Grafik içi seçici: yalnız ısı haritası açıkken görünür; seçim Swift'e gider ve kaydedilir
+  const heatCtl = document.getElementById("heatCtl");
+  const WINS = [[0, "Oto"], [12, "12s"], [24, "24s"], [48, "48s"], [72, "3g"], [168, "1hf"], [336, "2hf"], [720, "1ay"]];
+  function drawHeatCtl(opt, visible) {
+    if (!visible || !opt) { heatCtl.style.display = "none"; return; }
+    heatCtl.style.display = "flex";
+    let html = "<span class=lbl>Lik. ısı</span><span class=seg>";
+    [1, 2].forEach(function (m) {
+      html += "<button data-m='" + m + "' class='" + (opt.model === m ? "on" : "") + "'>Model " + m + "</button>";
+    });
+    html += "</span><span class=seg>";
+    WINS.forEach(function (w) {
+      const dis = w[0] > 0 && w[0] > opt.maxWin + 1;
+      html += "<button data-w='" + w[0] + "' class='" + (opt.win === w[0] ? "on" : "") + "'" + (dis ? " disabled title='Yüklü veri bu kadar geriye gitmiyor (en fazla " + opt.maxWin + " saat)'" : "") + ">" + w[1] + "</button>";
+    });
+    heatCtl.innerHTML = html + "</span>";
+    heatCtl.querySelectorAll("button").forEach(function (b) {
+      b.addEventListener("click", function (e) {
+        e.stopPropagation();
+        const m = b.dataset.m ? +b.dataset.m : opt.model, w = b.dataset.w != null ? +b.dataset.w : opt.win;
+        post({ type: "heatOpt", model: m, win: w });
+      });
+    });
+  }
+
+  function setLiq(o) {
+    if (!candleSeries) return;
+    drawHeatCtl(o && o.opt, !!(o && o.opt && o.opt.heat));
+    const heat = o && o.heat, map = o && o.liqMap;
+    if (heat) { if (!heatPrim) { heatPrim = new HeatPrimitive(); candleSeries.attachPrimitive(heatPrim); } heatPrim.setData(heat); }
+    else if (heatPrim) { try { candleSeries.detachPrimitive(heatPrim); } catch (e) {} heatPrim = null; }
+    if (map) { if (!mapPrim) { mapPrim = new MapPrimitive(); candleSeries.attachPrimitive(mapPrim); } mapPrim.setData(map); }
+    else if (mapPrim) { try { candleSeries.detachPrimitive(mapPrim); } catch (e) {} mapPrim = null; }
+  }
+
+  function addGroup(g, pane) {
+    g.series.forEach(function (s) {
+      let ser;
+      if (s.type === "band") {
+        // Ana panelde mum serisine, alt panelde grubun ilk gerçek serisine bağlanır (aşağıda)
+        const prim = new BandPrimitive();
+        bandsByKey[s.key] = { prim: prim, s: s, pane: pane };
+        return;
+      }
+      if (s.type === "candle") {
+        ser = chart.addSeries(LWC.CandlestickSeries, {
+          upColor: "#2ECC71", downColor: "#E74C3C", borderVisible: false,
+          wickUpColor: "#2ECC71", wickDownColor: "#E74C3C", title: eksenAdi(s.title),
+          priceLineVisible: false, priceFormat: fmt(s)
+        }, pane);
+        ser.setData(s.ohlc || []);
+        seriesByKey[s.key] = ser;
+        track(s.key, s.ohlc);
+        return;
+      }
+      if (s.type === "histogram") {
+        const ho = { color: s.color, title: eksenAdi(s.title), priceLineVisible: false,
+                     lastValueVisible: s.title !== "", priceFormat: fmt(s) };
+        if (s.base != null) ho.base = s.base;
+        if (s.scale) ho.priceScaleId = s.scale;
+        ser = chart.addSeries(LWC.HistogramSeries, ho, pane);
+        // Ayrı ölçekli sütun (ör. arka plan bölgesi): paneli boydan boya doldursun
+        if (s.scale) ser.priceScale().applyOptions({ scaleMargins: { top: 0, bottom: 0 } });
+      } else {
+        ser = chart.addSeries(LWC.LineSeries, {
+          color: s.color, lineWidth: s.width, lineStyle: s.style, lineType: s.step ? 1 : 0,
+          title: eksenAdi(s.title), priceLineVisible: false, lastValueVisible: s.title !== "",
+          crosshairMarkerVisible: false, priceFormat: fmt(s),
+          priceScaleId: s.scale || "right"
+        }, pane);
+        // Ayrı ölçek (ör. OI USDT çizgisi coin sütunlarıyla aynı panelde): eksende
+        // görünmez, kendi aralığında ölçeklenir
+        if (s.scale) ser.priceScale().applyOptions({ scaleMargins: { top: 0.1, bottom: 0.1 } });
+      }
+      ser.setData(s.data);
+      // Pine bgcolor: mumların arkasında kalsın
+      if (s.behind && ser.setSeriesOrder) { try { ser.setSeriesOrder(0); } catch (e) {} }
+      seriesByKey[s.key] = ser;
+      track(s.key, s.data);
+      syncLabel(ser, s, s.data[s.data.length - 1]);
+    });
+    // Bantları bağla (bağlanacak seri artık var)
+    g.series.forEach(function (s) {
+      if (s.type !== "band") return;
+      const b = bandsByKey[s.key];
+      const host = pane === 0 ? candleSeries
+        : g.series.map(function (x) { return seriesByKey[x.key]; }).find(function (x) { return !!x; });
+      if (!host) return;
+      try { host.attachPrimitive(b.prim); b.prim.setData(s.data); } catch (e) {}
+    });
+    const firstDef = g.series.find(function (x) { return x.type !== "band"; });
+    const first = firstDef ? seriesByKey[firstDef.key] : null;
+    if (first) {
+      (g.levels || []).forEach(function (l) {
+        first.createPriceLine({ price: l.value, color: l.color, lineWidth: 1, lineStyle: 2,
+                                axisLabelVisible: l.title !== "", title: eksenAdi(l.title) });
+      });
+    }
+  }
+
+  // Tam çizim — sembol/TF değişimi veya gösterge aç/kapa
+  function render(p, keepRange) {
+    let saved = null;
+    if (chart) {
+      try { saved = chart.timeScale().getVisibleLogicalRange(); } catch (e) {}
+      chart.remove();
+    }
+    payload = p;
+    seriesByKey = {}; lastTime = {}; lastPt = {}; bandsByKey = {}; heatPrim = null; mapPrim = null;
+    paneLegends.forEach(function (d) { d.remove(); }); paneLegends = [];
+    chart = LWC.createChart(el, options());
+
+    candleSeries = chart.addSeries(LWC.CandlestickSeries, {
+      upColor: "#2ECC71", downColor: "#E74C3C", borderVisible: false,
+      wickUpColor: "#2ECC71", wickDownColor: "#E74C3C",
+      priceFormat: { type: "price", precision: p.precision, minMove: Math.pow(10, -p.precision) }
+    }, 0);
+    candleSeries.setData(p.candles);
+    track("__candles", p.candles);
+    lastCandle = p.candles.length ? p.candles[p.candles.length - 1] : null;
+
+    volSeries = null;
+    if (p.volume) {
+      volSeries = chart.addSeries(LWC.HistogramSeries, {
+        priceFormat: { type: "volume" }, priceScaleId: "vol",
+        lastValueVisible: false, priceLineVisible: false
+      }, 0);
+      volSeries.priceScale().applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+      volSeries.setData(p.volume);
+      track("__volume", p.volume);
+    }
+
+    if (p.markers && p.markers.length) LWC.createSeriesMarkers(candleSeries, p.markers);
+
+    setLiq(p.liq);
+    p.overlays.forEach(function (g) { addGroup(g, 0); });
+    p.panes.forEach(function (g, i) { addGroup(g, i + 1); });
+
+    // Mum grafiği her zaman en az yarı alanı alsın: ana panel ağırlığı = panel sayısı
+    const panes = chart.panes();
+    const k = p.panes.length;
+    if (k && panes[0] && panes[0].setStretchFactor) {
+      try {
+        panes[0].setStretchFactor(Math.max(2, k));
+        for (let i = 1; i <= k; i++) if (panes[i]) panes[i].setStretchFactor(1);
+      } catch (e) {}
+    }
+
+    // Görünür aralık: grafik boyutunu aldıktan sonra uygula (ilk karede genişlik 0 olabilir)
+    const n = p.candles.length;
+    const range = keepRange && saved ? saved : { from: Math.max(0, n - (WEB ? Math.max(45, Math.min(160, Math.round(el.clientWidth / 6))) : 160)), to: n + (WEB && el.clientWidth < 600 ? 3 : 6) };
+    const apply = function () { try { chart.timeScale().setVisibleLogicalRange(range); } catch (e) {} };
+    apply();
+    requestAnimationFrame(apply);
+
+    chart.subscribeCrosshairMove(onCrosshair);
+    chart.timeScale().subscribeVisibleLogicalRangeChange(function () { draw.redraw(); });
+    p.panes.forEach(function () {
+      const d = document.createElement("div");
+      d.className = "plg";
+      document.body.appendChild(d);
+      paneLegends.push(d);
+    });
+    if (window.ResizeObserver && !el._plgObs) {
+      el._plgObs = new ResizeObserver(function () { requestAnimationFrame(placePaneLegends); });
+      el._plgObs.observe(el);
+    }
+    hovering = false;
+    drawLegend(lastCandle, null);
+    requestAnimationFrame(placePaneLegends);
+    if (p.drawings) draw.setItems(p.drawings);
+    requestAnimationFrame(function () { draw.redraw(); });
+  }
+
+  function upd(key, ser, data) {
+    if (!ser || !data) return;
+    for (const pt of data) {
+      if (pt.time >= (lastTime[key] ?? -Infinity)) {
+        try { ser.update(pt); lastTime[key] = pt.time; lastPt[key] = pt; } catch (e) {}
+      }
+    }
+  }
+
+  // Canlı güncelleme — yalnız son birkaç nokta gelir
+  function live(p) {
+    if (!chart || !payload) return;
+    upd("__candles", candleSeries, p.candles);
+    if (volSeries && p.volume) upd("__volume", volSeries, p.volume);
+    p.overlays.concat(p.panes).forEach(function (g) {
+      g.series.forEach(function (s) {
+        if (s.type === "candle") { upd(s.key, seriesByKey[s.key], s.ohlc); return; }
+        if (s.type === "band") { if (bandsByKey[s.key]) bandsByKey[s.key].prim.update(s.data); return; }
+        upd(s.key, seriesByKey[s.key], s.data);
+        syncLabel(seriesByKey[s.key], s, s.data[s.data.length - 1]);
+      });
+    });
+    if (p.candles.length) lastCandle = p.candles[p.candles.length - 1];
+    if (!hovering) drawLegend(lastCandle, null);
+    draw.redraw();   // otomatik fiyat ölçeği kayınca çizimler de kaymalı
+  }
+
+  function num(v) {
+    const prec = payload ? payload.precision : 2;
+    return Number(v).toFixed(prec);   // fiyat ekseniyle aynı biçim: nokta, binlik ayırıcı yok
+  }
+
+  function onCrosshair(param) {
+    if (!param || !param.time || !param.seriesData) { hovering = false; drawLegend(lastCandle, null); return; }
+    const c = param.seriesData.get(candleSeries);
+    hovering = !!c;
+    drawLegend(c || lastCandle, c ? param : null);
+  }
+
+  function drawLegend(c, param) {
+    if (!payload) { legend.innerHTML = ""; return; }
+    let html = "<b>" + payload.symbol + " · " + payload.interval + " · Binance Futures</b>";
+    if (c && c.open) {
+      const ch = (c.close - c.open) / c.open * 100;
+      const cls = c.close >= c.open ? "up" : "dn";
+      html += "A <span class=v>" + num(c.open) + "</span>Y <span class=v>" + num(c.high) +
+              "</span>D <span class=v>" + num(c.low) + "</span>K <span class=" + cls + ">" + num(c.close) +
+              " (" + (ch >= 0 ? "+" : "") + ch.toFixed(2) + "%)</span>";
+    }
+    if (param || DAR) {
+      const parts = [];
+      payload.overlays.forEach(function (g) {
+        g.series.forEach(function (s) {
+          if (!s.title) return;
+          const d = param ? param.seriesData.get(seriesByKey[s.key]) : lastPt[s.key];
+          if (d && d.value != null && d.color !== CLEAR) parts.push(s.title + " <span style='color:" + s.color + "'>" + num(d.value) + "</span>");
+        });
+      });
+      if (parts.length) html += "<div class=ov><span>" + parts.join("</span><span>") + "</span></div>";
+    }
+    legend.innerHTML = html;
+    drawPaneLegends(param);
+  }
+
+  // ── Panel etiketleri (TV tarzı): sol üstte ad + parametre + değerler ──
+  function fmtVal(s, v) {
+    if (s.format === "volume") {
+      const a = Math.abs(v);
+      if (a >= 1e9) return (v / 1e9).toFixed(2) + "B";
+      if (a >= 1e6) return (v / 1e6).toFixed(2) + "M";
+      if (a >= 1e3) return (v / 1e3).toFixed(2) + "K";
+      return v.toFixed(0);
+    }
+    return Number(v).toFixed(s.precision == null ? 2 : s.precision);
+  }
+
+  function drawPaneLegends(param) {
+    if (!payload) return;
+    payload.panes.forEach(function (g, i) {
+      const d = paneLegends[i];
+      if (!d) return;
+      const parts = [];
+      g.series.forEach(function (s) {
+        if (s.noLegend) return;
+        const ser = seriesByKey[s.key];
+        const pt = param ? param.seriesData.get(ser) : lastPt[s.key];
+        if (!pt) return;
+        if (s.type === "candle") {
+          if (pt.close == null) return;
+          const up = pt.close >= pt.open;
+          parts.push("<span style='color:" + (up ? "#2ECC71" : "#E74C3C") + "'>" + fmtVal(s, pt.close) + "</span>");
+          return;
+        }
+        if (pt.value == null || pt.color === CLEAR) return;
+        // Tek serili panelde ad zaten etikette yazıyor (RSI 14 → yalnız değer)
+        const name = g.series.length === 1 ? "" : (s.title || (s.type === "histogram" ? "Hist" : ""));
+        const col = (s.type === "histogram" && pt.color) ? pt.color : s.color;
+        parts.push((name ? name + " " : "") + "<span style='color:" + col + "'>" + fmtVal(s, pt.value) + "</span>");
+      });
+      d.innerHTML = "<b>" + (g.label || g.title) + "</b>" + parts.join("");
+    });
+    placePaneLegends();
+  }
+
+  // Panel yerleri: sürükleme/boyut değişiminde kayar → her çizimde yeniden hesapla
+  function placePaneLegends() {
+    if (!chart || !paneLegends.length) return;
+    try { placeNow(); } catch (e) {}
+  }
+  function placeNow() {
+    const panes = chart.panes();
+    const top0 = el.getBoundingClientRect().top;
+    paneLegends.forEach(function (d, i) {
+      const pane = panes[i + 1];
+      // İlk karede panel elemanı henüz yok (null) → sonraki karede yerleşir
+      const pe = pane && pane.getHTMLElement ? pane.getHTMLElement() : null;
+      if (!pe) { d.style.display = "none"; return; }
+      const r = pe.getBoundingClientRect();
+      d.style.display = r.height > 24 ? "" : "none";
+      d.style.top = Math.round(r.top - top0 + 4) + "px";
+    });
+  }
+
+  window.Manaliz = {
+    render: render, live: live,
+    liq: function (o) { try { setLiq(o); } catch (e) { post({ type: "error", message: "liq: " + e }); } },
+    setTool: function (t) { draw.setTool(t); },
+    deleteSelected: function () { draw.deleteSelected(); },
+    clearDrawings: function () { draw.clear(); }
+  };
+  post({ type: "ready" });
+})();
+</script>
+</body>
+</html>
